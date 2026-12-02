@@ -62,7 +62,8 @@ test('/handoff keep writes the note in the place kept for the project: the task 
     return { value: undefined }
   })
 
-  await $.session.start({ cwd: 'C:\\Work', surface: 'terminal', isInteractive: true })
+  // Nobody to show the settings to: the hand-off runs at once from the kept ones.
+  await $.session.start({ cwd: 'C:\\Work', surface: 'terminal', isInteractive: false })
   const ran = await $.command.run({ command: 'handoff', args: 'keep', ...RUN })
 
   const path = 'C:\\Work\\hand-off\\2026-12-02-0905-cart-savings-line.md'
@@ -82,7 +83,7 @@ test('/handoff keep writes the note in the place kept for the project: the task 
   expect(JSON.stringify(ran)).toContain('Hand-off note written')
 })
 
-test('the first hand-off in a project asks where the notes go, and writes nothing yet', async ($, on) => {
+test('the first hand-off in a project opens the setup, and writes nothing yet', async ($, on) => {
   const written: string[] = []
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
@@ -101,11 +102,201 @@ test('the first hand-off in a project asks where the notes go, and writes nothin
 
   await $.session.start({ cwd: 'C:\\Work', surface: 'terminal', isInteractive: true })
   const ran = await $.command.run({ command: 'handoff', args: '', ...RUN })
-  expect(JSON.stringify(ran)).toContain('Where should hand-off notes be kept')
+  expect(JSON.stringify(ran)).toContain('Set up hand-off for this project')
   expect(written).toEqual([])
 
   const band = await $.ui.mount({ plugin: 'hand-off', surface: 'terminal', component: 'AbovePrompt', viewport: { columns: 160, rows: 40 }, props: BAND })
-  expect(await band.find({ type: 'Button', text: /Add folder here/ })).toBeDefined()
-  expect(await band.find({ type: 'Button', text: /Choose folder/ })).toBeDefined()
+  // Choosing only marks an option: the hand-off waits for Save.
+  // The setup is one drawing that reads the keys itself; its rows come as its props.
+  const keys = await band.find({ type: 'Client' })
+  expect(keys).toBeDefined()
+  expect(JSON.stringify(keys)).toContain('A folder I choose')
+  expect(JSON.stringify(keys)).toContain('Save')
+  expect(written).toEqual([])
   await band.unmount()
+})
+
+test('the note leaves out what the project chose not to refer to, and names the SDD file in use', async ($, on) => {
+  const files = new Map<string, string>()
+  const messages = [
+    { role: 'user' as const, text: 'do item 2 of the plan', toolUses: [] },
+    {
+      role: 'assistant' as const,
+      text: 'item 2 done',
+      toolUses: [
+        { tool_use_id: 'r1', tool: 'Read', input: { file_path: 'C:\\Work\\docs\\sdd\\active\\cart.md' } },
+        { tool_use_id: 'e1', tool: 'Edit', input: { file_path: 'C:\\Work\\src\\cart.ts' } },
+      ],
+    },
+  ]
+  const settings = { folder: 'C:\\Work\\hand-off', exchanges: 5, commits: false, pending: false, files: false, sdd: true, sddFolder: 'docs/sdd' }
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:\\Work' }))
+  on('session.id', () => ({ value: 'conversation-2' }))
+  on('session.messages', () => ({ value: messages }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: new Date(2026, 11, 2, 9, 5).getTime() }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Home' : undefined }))
+  on('fs.read', (_, e) => (e.path.endsWith('hand-off-places.json') ? { value: JSON.stringify({ 'c:\\work': settings }) } : { deny: 'no such file' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: 'true', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('model.complete', () => ({
+    value: {
+      isAnswered: true,
+      text: 'ABSTRACT: Item 2 of the cart plan is done.\nTITLE: Cart plan item two\n---\n## Where the work stands\nItem 2 done.\n## Next step\nItem 3.',
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+    },
+  }))
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: 'C:\\Work', surface: 'terminal', isInteractive: false })
+  await $.command.run({ command: 'handoff', args: 'keep', ...RUN })
+  const note = files.get('C:\\Work\\hand-off\\2026-12-02-0905-cart-plan-item-two.md') ?? ''
+  expect(note).toContain('## Spec (SDD)')
+  expect(note).toContain('- C:\\Work\\docs\\sdd\\active\\cart.md')
+  expect(note).not.toContain('## Last 5 commits')
+  expect(note).not.toContain('## Files changed')
+  expect(note).not.toContain('Git branch')
+})
+
+test('the setup opens as a pane drawn by its own key-reading module', async ($, on) => {
+  const opened: unknown[] = []
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  // The dialog opens a moment after the command, once the prompt box is empty: the timers run at once here.
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.panes', () => ({ value: [{ id: 'hand-off-setup', title: 'HAND-OFF', isShown: true, isFocused: true, isPlaced: true }] }))
+  on('ui.open', (_, e) => {
+    opened.push(e)
+
+    return { value: { isPlaced: true as const } }
+  })
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', () => ({ deny: 'no such file' }))
+
+  await $.session.start({ cwd: 'C:/Work', surface: 'terminal', isInteractive: true })
+  const ran = await $.command.run({ command: 'handoff', args: 'setup', ...RUN })
+  expect(JSON.stringify(ran)).toContain('setup is open')
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  // It opens without asking for the keyboard: a click inside gives the setup's drawing the keys.
+  expect(JSON.stringify(opened)).toContain('"id":"hand-off-setup"')
+  expect(JSON.stringify(opened)).not.toContain('"focus":true')
+
+  const pane = await $.ui.mount({
+    plugin: 'hand-off',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'hand-off-setup',
+    viewport: { columns: 160, rows: 40 },
+    props: { title: 'HAND-OFF', isFocused: true, bodyColumns: 70, placement: 'inline', scroll: { offset: 0, bodyRows: 12 }, view: {} },
+  })
+  const keys = await pane.find({ type: 'Client' })
+  expect(keys).toBeDefined()
+  expect(JSON.stringify(keys)).toContain('Commits')
+  expect(JSON.stringify(keys)).toContain('Save')
+  await pane.unmount()
+})
+
+test('the first hand-off asked for in a conversation shows the kept settings before running', async ($, on) => {
+  const written: string[] = []
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', (_, e) => (e.path.endsWith('hand-off-places.json') ? { value: JSON.stringify({ 'c:/work': 'C:/Work/hand-off' }) } : { deny: 'no such file' }))
+  on('fs.write', (_, e) => {
+    written.push(e.path)
+
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: 'C:/Work', surface: 'terminal', isInteractive: true })
+  const ran = await $.command.run({ command: 'handoff', args: '', ...RUN })
+  expect(JSON.stringify(ran)).toContain('settings for this conversation are open')
+  expect(written).toEqual([])
+})
+
+test('in the setup, the arrows move along rows and between them, and Enter picks', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', () => ({ deny: 'no such file' }))
+
+  await $.session.start({ cwd: 'C:/Work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'handoff', args: 'setup', ...RUN })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  const mountPane = () =>
+    $.ui.mount({
+      plugin: 'hand-off',
+      surface: 'terminal',
+      component: 'Pane',
+      requestId: 'hand-off-setup',
+      viewport: { columns: 160, rows: 40 },
+      props: { title: 'HAND-OFF', isFocused: true, bodyColumns: 70, placement: 'inline', scroll: { offset: 0, bodyRows: 12 }, view: {} },
+    })
+  const pane = await mountPane()
+  // Right along the tabs to Conversation, Enter to open it.
+  await pane.key({ key: 'right' })
+  await pane.key({ key: 'return' })
+  await pane.unmount()
+  const again = await mountPane()
+  const props = JSON.stringify(await again.find({ type: 'Client' }))
+  expect(props).toContain('the last exchanges each note is written from')
+  await again.unmount()
+})
+
+test('while the setup is open it holds the prompt bar: nothing is sent, and the bar gets its text back at the close', async ($, on) => {
+  const fills: string[] = []
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('prompt.read', () => ({ value: { text: 'half a question', cursor: 4 } }))
+  on('prompt.fill', (_, e) => {
+    fills.push(e.text)
+
+    return { isFilled: true }
+  })
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', () => ({ deny: 'no such file' }))
+
+  await $.session.start({ cwd: 'C:/Work', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'handoff', args: 'setup', ...RUN })
+  for (let turn = 0; turn < 2000 && fills.length === 0; turn++) await Promise.resolve()
+  // The bar is held empty (two line breaks, the caret between): nothing to read there.
+  expect(fills[0]).toBe('\n\u2800\n\u2800')
+
+  const sent = await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
+  expect(JSON.stringify(sent)).toContain('hand-off setup is open')
 })

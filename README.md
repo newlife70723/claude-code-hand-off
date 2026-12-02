@@ -47,49 +47,58 @@ claude plugin install hand-off --marketplace newlife70723/claude-code-hand-off
 
 - `/handoff` writes the note, clears the conversation and starts again from the note. The old conversation stays in the list, should you need it.
 - `/handoff keep` writes the note and stays in this conversation.
-- A HAND-OFF button above the prompt does the same as `/handoff`. Beside it, how full the context is; its color turns amber from half full and red above 80%.
+- `/handoff setup` opens the settings (below).
+- A HAND-OFF tab above the prompt: its word does the same as `/handoff`, its `≡` opens the settings. Beside it, how full the context is; its color turns amber from half full and red above 80%.
 
 ```
-╭────────────╮
-│  HAND-OFF  │  context 63% full
-╰────────────╯
+╭──────────────╮
+│ ≡ HAND-OFF   │  context 63% full
+╰──────────────╯
 ```
+
+The first hand-off asked for in each conversation shows the settings first (with what is kept for the project); Save, then press HAND-OFF again. Save only saves: it never starts a hand-off.
 
 ## With the dashboard mod
 
 The hand-off is one of a series with [claude-code-dashboard](https://github.com/newlife70723/claude-code-dashboard), a small dashboard of token usage and memory above the prompt. Each works alone. Where both are installed, they show as one: the dashboard draws the HAND-OFF tab on top of its token usage panel, and this mod leaves its own button out while `/handoff` keeps working.
 
 ```
-╭────────────╮
-│  HAND-OFF  │
+╭──────────────╮
+│ ≡ HAND-OFF   │
 ╭─ TOKEN USAGE · Opus 5.5 ──────╮
 ```
 
 Each knows the other is there by its command (`/dashboard`, `/handoff`); neither holds the other's code.
 
-## Where the notes go
+## Settings
 
-The first hand-off in a project writes nothing yet: it asks, above the prompt, where that project's notes should be kept.
+Kept per project in `~/.claude/hand-off-places.json`. The first hand-off in a project writes nothing until they are saved. Four pages, one choice per row:
 
 ```
-╭─ HAND-OFF · where should the notes be kept? ────────────────────╮
-│ Each hand-off keeps a short note of the work in hand,           │
-│ so a fresh conversation can pick it up. Asked once per project. │
-│                                                                 │
-│ ( Add folder here ) ( Choose folder ) ( Type a path ) ( Not now )│
-╰─────────────────────────────────────────────────────────────────╯
+ Place   Conversation   Commits   Auto
+
+ the last exchanges each note is written from
+ ( ) None: from the git commits alone
+ ( ) The last 5
+ (●) The last 10
+ ( ) The last 20
+ ( ) All of the conversation (a longer, costlier note)
+
+ Save   Cancel
 ```
 
-- **Add folder here:** a `hand-off` folder is made in the project.
-- **Choose folder:** the system's own folder window opens (Windows, macOS).
-- **Type a path:** a full path, or a folder inside the project.
-- **Not now:** nothing is written.
+- **Place:** a `hand-off` folder in the project, a folder chosen in the system's folder window (Windows, macOS), or a typed path.
+- **Conversation:** how many of the last exchanges the note is written from: None, 5, 10, 20 or All.
+- **Commits:** how many of the last git commits it names, with what is not committed: None, 3, 5 or 10. Conversation and Commits cannot both be None.
+- **Auto:** hand off by itself, at the end of a reply, once the context is 50, 60, 70 or 80% full; Off by default. In a session nobody is in (`claude -p`, automatic work) the fresh conversation goes on with the work; otherwise it says what it understood and waits.
 
-The answer is kept per project in `~/.claude/hand-off-places.json`, and the hand-off then goes on. A session nobody can be asked in (`claude -p`) uses the project's `hand-off` folder.
+While the settings are open they hold the prompt bar, as a dialog would: the arrows move (Up and Down between rows, Left and Right along one), Enter chooses, typing fills the path box, and nothing is sent until Save or Cancel. A session nobody can be asked in uses the project's `hand-off` folder and the defaults.
+
+Where an SDD file under `docs/sdd` was read or changed in the exchanges, the note names it (it does not copy it) and says which of its items was in progress.
 
 ## What it costs
 
-Each note is one call to Sonnet, reading the last exchanges (at most about 36,000 characters) and the git log. Nothing is sent while the button just sits there.
+Each note is one call to Sonnet, reading the last exchanges (at most about 36,000 characters; about 150,000 for All) and the git log. Nothing is sent while the button just sits there.
 
 ## What it needs
 
