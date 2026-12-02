@@ -1,0 +1,5 @@
+{
+  "name": "hand-off",
+  "version": "0.1.0",
+  "description": "/handoff: writes a short note of the current work (from the last 5 to 10 exchanges and the last five git commits) into the project's \"hand-off record\" folder, then starts a fresh conversation from it"
+}

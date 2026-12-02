@@ -1,0 +1,5 @@
+{
+  "name": "claude-code-hand-off",
+  "owner": { "name": "newlife70723" },
+  "plugins": [{ "name": "hand-off", "source": "./" }]
+}
