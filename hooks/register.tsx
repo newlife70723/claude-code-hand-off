@@ -6,8 +6,13 @@ import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 // conversation (what the person asked, what Claude did and answered) and,
 // where the project is in git, from its last five commits; has a model write
 // a short note from those; and keeps the note as a file in the project's
-// "hand-off record" folder. The note opens with one sentence that tells the
-// next agent what the task is.
+// hand-off folder. The note opens with one sentence that tells the next agent
+// what the task is.
+//
+// Where the notes go is asked the first time in each project, above the
+// prompt: a "hand-off" folder in the project, or a place the person types.
+// The answer is kept in ~/.claude/hand-off-places.json. A session nobody can
+// be asked in (claude -p) uses the project's folder.
 //
 //   /handoff        writes the note, then clears the conversation and starts
 //                   again from the note (the old conversation stays resumable)
@@ -25,7 +30,8 @@ import type { EngineInterface, Register, SessionMessage } from 'claude-code'
 // Only the last exchanges are read, never the whole conversation: that keeps
 // the note about the work in hand, and the writing cheap.
 
-const FOLDER = 'hand-off record'
+/** The folder made in the project for the notes, where the person says yes. */
+const FOLDER = 'hand-off'
 const MIN_EXCHANGES = 5
 const MAX_EXCHANGES = 10
 const MAX_CHARS = 36_000
@@ -39,6 +45,97 @@ const KEY_FILL = '#2b3345'
 const KEY_INK = '#1b1f27'
 const AMBER = '#e0af4f'
 const RED = '#e5534b'
+
+/** The question of where the notes go, while it is open. */
+const ask = {
+  pending: undefined as { isKept: boolean } | undefined,
+  /** The project the question is about, as it was when asked. */
+  cwd: '',
+  isTyping: false,
+  /** True while the system's folder window is open. */
+  isPicking: false,
+  problem: '',
+}
+
+const sepOf = (folder: string): string => (folder.includes('\\') ? '\\' : '/')
+const keyOf = (folder: string): string => folder.replace(/[\\/]+$/, '').toLowerCase()
+
+async function placesFile($: EngineInterface): Promise<string | undefined> {
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+
+  return home === undefined ? undefined : `${home}${sepOf(home)}.claude${sepOf(home)}hand-off-places.json`
+}
+
+async function readPlaces($: EngineInterface): Promise<Record<string, string>> {
+  const file = await placesFile($)
+  if (file === undefined) return {}
+  try {
+    const parsed: unknown = JSON.parse(await $.fs.read(file))
+
+    return parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, string>) : {}
+  } catch {
+    return {}
+  }
+}
+
+/** Where this project's notes go, or undefined where that was never asked. */
+async function placeOf($: EngineInterface, cwd: string): Promise<string | undefined> {
+  const kept = (await readPlaces($))[keyOf(cwd)]
+
+  return typeof kept === 'string' && kept !== '' ? kept : undefined
+}
+
+async function keepPlace($: EngineInterface, cwd: string, folder: string): Promise<void> {
+  const file = await placesFile($)
+  if (file === undefined) return
+  const places = await readPlaces($)
+  places[keyOf(cwd)] = folder
+  await $.fs.write(file, `${JSON.stringify(places, null, 2)}\n`)
+}
+
+/**
+ * Opens the system's own folder window, starting at `from`, and answers the
+ * folder chosen: '' where the person closed it, undefined where none could be
+ * opened (no Windows, no macOS). It waits for the person, up to ten minutes.
+ */
+async function pickFolder($: EngineInterface, from: string): Promise<string | undefined> {
+  const isWindows = from.includes('\\') || /^[a-zA-Z]:/.test(from)
+  const argv = isWindows
+    ? [
+        'powershell.exe',
+        '-NoProfile',
+        '-STA',
+        '-Command',
+        [
+          'Add-Type -AssemblyName System.Windows.Forms',
+          '$f = New-Object System.Windows.Forms.FolderBrowserDialog',
+          "$f.Description = 'Where should hand-off notes be kept for this project?'",
+          '$f.ShowNewFolderButton = $true',
+          `$f.SelectedPath = '${from.replace(/'/g, "''")}'`,
+          // An owner kept on top, so the window opens over the terminal.
+          '$o = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }',
+          "if ($f.ShowDialog($o) -eq 'OK') { Write-Output $f.SelectedPath }",
+        ].join('; '),
+      ]
+    : ['osascript', '-e', 'POSIX path of (choose folder with prompt "Where should hand-off notes be kept for this project?")']
+  const ran = await $.process.run(argv, { timeoutMs: 600_000 }).catch(() => undefined)
+  if (ran === undefined) return undefined
+  // osascript ends with an error where the person cancels: that is a close, not a failure.
+  if (ran.exitCode !== 0) return isWindows ? undefined : ''
+
+  return ran.stdout.trim().replace(/[\\/]+$/, '')
+}
+
+/** The folder the person typed, made absolute against the project's. */
+function folderFrom(typed: string, cwd: string): string {
+  const bare = typed.trim().replace(/^["']+|["']+$/g, '').replace(/[\\/]+$/, '')
+  if (bare === '') return ''
+  const isAbsolute = /^[a-zA-Z]:[\\/]/.test(bare) || bare.startsWith('\\\\') || bare.startsWith('/')
+
+  return isAbsolute ? bare : `${cwd.replace(/[\\/]+$/, '')}${sepOf(cwd)}${bare}`
+}
+
+let isInteractive = true
 
 const gauge = { percent: undefined as number | undefined, isAsked: false, isWriting: false, hasDashboard: false }
 
@@ -163,7 +260,7 @@ const RULES = [
 type Written = { path: string; abstract: string } | { problem: string }
 
 /** Writes the note, and answers where it is. */
-async function writeNote($: EngineInterface): Promise<Written> {
+async function writeNote($: EngineInterface, folder: string): Promise<Written> {
   const cwd = await $.session.cwd()
   const all = exchangesOf(await $.session.messages())
   if (all.length === 0) return { problem: 'There is nothing to hand off yet: this conversation has no exchange.' }
@@ -199,9 +296,8 @@ async function writeNote($: EngineInterface): Promise<Written> {
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
   const time = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'work'
-  // The project folder's own separator: a backslash on Windows, a slash elsewhere.
-  const sep = cwd.includes('\\') ? '\\' : '/'
-  const path = `${cwd.replace(/[\\/]+$/, '')}${sep}${FOLDER}${sep}${stamp}-${time}-${slug}.md`
+  // The folder's own separator: a backslash on Windows, a slash elsewhere.
+  const path = `${folder}${sepOf(folder)}${stamp}-${time}-${slug}.md`
   const note = [
     `TASK: ${abstract}`,
     '',
@@ -244,13 +340,14 @@ async function startFrom($: EngineInterface, path: string): Promise<void> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    isInteractive = e.isInteractive
     gauge.percent = (await $.session.usage().catch(() => undefined))?.context.percent
     gauge.isAsked = true
     void findDashboard($).catch(() => undefined)
     await $.command
       .register({
         name: 'handoff',
-        description: 'Compact by hand-off: write a note of the current work to "hand-off record" and start fresh from it',
+        description: 'Compact by hand-off: write a note of the current work to the hand-off folder and start fresh from it',
         argumentHint: '[keep: write the note and stay here]',
       })
       .catch(() => undefined)
@@ -261,10 +358,25 @@ export const register: Register = on => {
   on('command.run', { command: 'handoff' }, async ($, e) => {
     const isKept = /^keep\b/i.test(e.args.trim())
     if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
+    const cwd = await $.session.cwd()
+    let folder = await placeOf($, cwd)
+    if (folder === undefined) {
+      if (isInteractive) {
+        // Asked above the prompt; the answer runs the hand-off again.
+        ask.pending = { isKept }
+        ask.cwd = cwd
+        ask.isTyping = false
+        ask.problem = ''
+        $.ui.invalidate('ui.render')
+
+        return { text: 'Where should hand-off notes be kept for this project? Choose above the prompt.' }
+      }
+      folder = `${cwd.replace(/[\\/]+$/, '')}${sepOf(cwd)}${FOLDER}`
+    }
     $.ui.toast('Writing the hand-off note...')
     gauge.isWriting = true
     $.ui.invalidate('ui.render')
-    const written = await writeNote($).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
+    const written = await writeNote($, folder).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
     gauge.isWriting = false
     $.ui.invalidate('ui.render')
     if ('problem' in written) return { text: written.problem }
@@ -306,10 +418,190 @@ export const register: Register = on => {
         })
         .catch(() => undefined)
     }
+    const { Box, Button, Input, Text } = $.ui.resolve(e)
+    if (ask.pending !== undefined) {
+      const pending = ask.pending
+      const settle = (folder: string): void => {
+        void (async () => {
+          const cwd = await $.session.cwd()
+          await keepPlace($, cwd, folder)
+          ask.pending = undefined
+          ask.isTyping = false
+          $.ui.invalidate('ui.render')
+          await $.command.run({ command: 'handoff', args: pending.isKept ? 'keep' : '' })
+        })().catch(() => undefined)
+      }
+      const here = (): void => {
+        void $.session
+          .cwd()
+          .then(cwd => settle(`${cwd.replace(/[\\/]+$/, '')}${sepOf(cwd)}${FOLDER}`))
+          .catch(() => undefined)
+      }
+      const typed = (value: string): void => {
+        void $.session
+          .cwd()
+          .then(cwd => {
+            const folder = folderFrom(value, cwd)
+            if (folder === '') {
+              ask.problem = 'Type a folder, or press Esc and choose again.'
+              $.ui.invalidate('ui.render')
+
+              return
+            }
+            settle(folder)
+          })
+          .catch(() => undefined)
+      }
+      const cancel = (): void => {
+        ask.pending = undefined
+        ask.isTyping = false
+        ask.isPicking = false
+        $.ui.invalidate('ui.render')
+      }
+      // The system's folder window; where none opens, the typed path instead.
+      const browse = (): void => {
+        if (ask.isPicking) return
+        ask.isPicking = true
+        ask.problem = ''
+        $.ui.invalidate('ui.render')
+        void (async () => {
+          const folder = await pickFolder($, ask.cwd)
+          ask.isPicking = false
+          if (folder === undefined) {
+            ask.isTyping = true
+            ask.problem = 'No folder window could be opened here: type the folder instead.'
+            $.ui.invalidate('ui.render')
+
+            return
+          }
+          if (folder === '') {
+            $.ui.invalidate('ui.render')
+
+            return
+          }
+          settle(folder)
+        })().catch(() => {
+          ask.isPicking = false
+          $.ui.invalidate('ui.render')
+        })
+      }
+
+      // The question, framed as the series' panels are: the topic in the top
+      // edge, a dim round border, the choices as rows of their own, the one
+      // to take filled as the series' buttons are, the place it makes beside it.
+      const inner = Math.max(40, Math.min(e.props.bodyColumns - 4, 78))
+      const fit = (text: string, room: number): string =>
+        text.length <= room ? text : `\u2026${text.slice(text.length - room + 1)}`
+      const target = `${ask.cwd.replace(/[\\/]+$/, '')}${sepOf(ask.cwd || '\\')}${FOLDER}`
+      const title = 'HAND-OFF'
+      const question = ' where should the notes be kept? '
+      const line = (key: string, content: JSX.Element | string | null): JSX.Element => (
+        <Box key={key} flexDirection="row">
+          <Text dimColor>{'\u2502 '}</Text>
+          <Box width={inner} flexDirection="row">
+            {content}
+          </Box>
+          <Text dimColor>{' \u2502'}</Text>
+        </Box>
+      )
+      // A choice is a button: a filled pill with round ends. The one to take
+      // is bright with dark ink; the others sit on the series' quiet fill. All
+      // light up under the pointer.
+      // Every button is drawn alike, on the same quiet fill, so only the one
+      // under the pointer is bright:
+      // its round ends and its middle light up together, as one hover group.
+      const pill = (key: string, label: string, _isMain: boolean, press: () => void): JSX.Element => (
+        <Button key={key} plain label={label} onPress={press}>
+          <Text color={KEY_FILL} hover={{ scope: key, color: CALM }}>
+            {'\ue0b6'}
+          </Text>
+          <Text backgroundColor={KEY_FILL} hover={{ scope: key, backgroundColor: CALM, color: KEY_INK }}>
+            {` ${label} `}
+          </Text>
+          <Text color={KEY_FILL} hover={{ scope: key, color: CALM }}>
+            {'\ue0b4'}
+          </Text>
+        </Button>
+      )
+      const pills = (key: string, items: readonly JSX.Element[]): JSX.Element =>
+        line(
+          key,
+          <Box flexDirection="row">
+            <Text> </Text>
+            {items.flatMap((item, at) => (at === 0 ? [item] : [<Text key={`${key}-gap-${at}`}>{'  '}</Text>, item]))}
+          </Box>,
+        )
+
+      return (
+        <Box flexDirection="column">
+          {rest}
+          <Box key="hand-off-ask" flexDirection="column" marginTop={1}>
+            <Text>
+              <Text dimColor>{'\u256d\u2500 '}</Text>
+              <Text weight="bold" color={CALM}>
+                {title}
+              </Text>
+              <Text dimColor>{` \u00b7${question}${'\u2500'.repeat(Math.max(0, inner - title.length - question.length - 2))}\u256e`}</Text>
+            </Text>
+            {line('gap-1', null)}
+            {line('about-1', <Text>Each hand-off keeps a short note of the work in hand,</Text>)}
+            {line('about-2', <Text>so a fresh conversation can pick it up. Asked once per project.</Text>)}
+            {line('gap-2', null)}
+            {ask.isTyping
+              ? [
+                  line(
+                    'folder',
+                    <Input
+                      key="hand-off-folder"
+                      label=" Folder  "
+                      placeholder="a full path, or a folder inside this project"
+                      submitLabel="keep notes here"
+                      autoFocus
+                      onSubmit={typed}
+                    />,
+                  ),
+                  line(
+                    'folder-help',
+                    <Text color={ask.problem === '' ? undefined : AMBER} dimColor={ask.problem === ''}>
+                      {ask.problem === '' ? ' Enter keeps notes there.' : ` ${ask.problem}`}
+                    </Text>,
+                  ),
+                  line('gap-typed', null),
+                  pills('typed-buttons', [
+                    pill('hand-off-back', 'Back', false, () => {
+                      ask.isTyping = false
+                      ask.problem = ''
+                      $.ui.invalidate('ui.render')
+                    }),
+                  ]),
+                ]
+              : [
+                  pills('choices', [
+                    pill('hand-off-here', 'Add folder here', true, here),
+                    pill('hand-off-elsewhere', ask.isPicking ? 'Choosing...' : 'Choose folder', false, browse),
+                    pill('hand-off-type', 'Type a path', false, () => {
+                      ask.isTyping = true
+                      $.ui.invalidate('ui.render')
+                    }),
+                    pill('hand-off-cancel', 'Not now', false, cancel),
+                  ]),
+                  line('gap-notes', null),
+                  line(
+                    'where',
+                    <Text dimColor>
+                      {ask.isPicking ? ' Pick a folder in the folder window that opened.' : ` Add folder here: ${fit(target, inner - 19)}`}
+                    </Text>,
+                  ),
+                ]}
+            {line('gap-3', null)}
+            <Text dimColor>{`\u2570${'\u2500'.repeat(inner + 2)}\u256f`}</Text>
+          </Box>
+        </Box>
+      )
+    }
     // With the dashboard there, the button is its to draw.
     if (gauge.hasDashboard) return rest
     const percent = gauge.percent
-    const { Box, Button, Text } = $.ui.resolve(e)
     const press = (): void => {
       if (gauge.isWriting) return
       void $.command.run({ command: 'handoff' }).catch(() => undefined)
