@@ -21,7 +21,7 @@ test('/handoff keep writes the note in the place kept for the project: the task 
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:\\Work' }))
+  on('session.root', () => ({ value: 'C:\\Work' }))
   on('session.id', () => ({ value: 'conversation-1' }))
   on('session.messages', () => ({ value: messages }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
@@ -38,7 +38,7 @@ test('/handoff keep writes the note in the place kept for the project: the task 
   on('process.run', (_, e) => {
     const args = e.argv.slice(3).join(' ')
     let stdout = ''
-    if (args.startsWith('rev-parse')) stdout = 'true'
+    if (args.startsWith('rev-parse')) stdout = args.includes('--show-toplevel') ? 'C:/Work' : 'true'
     if (args.startsWith('log')) stdout = ['a1 | 2026-12-02 | five', 'a2 | 2026-12-01 | four', 'a3 | 2026-12-01 | three', 'a4 | 2026-11-30 | two', 'a5 | 2026-11-30 | one'].join('\n')
     if (args.startsWith('branch')) stdout = 'feature-x'
     if (args.startsWith('status')) stdout = ' M file12.ts'
@@ -83,12 +83,99 @@ test('/handoff keep writes the note in the place kept for the project: the task 
   expect(JSON.stringify(ran)).toContain('Hand-off note written')
 })
 
+test('work in more than one repo: the note names the commits of each repo a changed file is in', async ($, on) => {
+  const files = new Map<string, string>()
+  let prompt = ''
+  const messages = [
+    { role: 'user' as const, text: 'fix the login on both sides', toolUses: [] },
+    {
+      role: 'assistant' as const,
+      text: 'done',
+      toolUses: [
+        { tool_use_id: 'e1', tool: 'Edit', input: { file_path: 'C:\\Front\\src\\login.ts' } },
+        { tool_use_id: 'e2', tool: 'Edit', input: { file_path: 'C:\\Back\\Api\\Login.cs' } },
+        // Read only: its repo is not named.
+        { tool_use_id: 'r1', tool: 'Read', input: { file_path: 'C:\\Other\\notes.md' } },
+        // Not in git: left out.
+        { tool_use_id: 'e3', tool: 'Write', input: { file_path: 'C:\\Scratch\\todo.md' } },
+      ],
+    },
+  ]
+  // The repo a folder is in, as git names it; none for a folder outside git.
+  const tops: Record<string, string> = { 'C:\\Front': 'C:/Front', 'C:\\Front\\src': 'C:/Front', 'C:\\Back\\Api': 'C:/Back', 'C:/Front': 'C:/Front', 'C:/Back': 'C:/Back', 'C:\\Other': 'C:/Other' }
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:\\Front' }))
+  on('session.id', () => ({ value: 'conversation-3' }))
+  on('session.messages', () => ({ value: messages }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: new Date(2026, 11, 2, 9, 5).getTime() }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Home' : undefined }))
+  on('fs.read', (_, e) =>
+    e.path.endsWith('hand-off-places.json')
+      ? { value: JSON.stringify({ 'c:\\front': { folder: 'C:\\Front\\hand-off', exchanges: 5, commits: 3, pending: true, files: true, sdd: false, sddFolder: 'docs/sdd' } }) }
+      : { deny: 'no such file' },
+  )
+  on('process.run', (_, e) => {
+    const cwd = e.argv[2] ?? ''
+    const args = e.argv.slice(3).join(' ')
+    const top = tops[cwd]
+    const side = top === 'C:/Back' ? 'back' : 'front'
+    let stdout = ''
+    const exitCode = top === undefined ? 128 : 0
+    if (args === 'rev-parse --show-toplevel') stdout = top ?? ''
+    if (args === 'rev-parse --is-inside-work-tree') stdout = 'true'
+    if (args.startsWith('log')) stdout = `${side[0]}1 | 2026-12-02 | ${side} commit`
+    if (args.startsWith('branch')) stdout = `${side}-branch`
+    if (args.startsWith('status')) stdout = side === 'back' ? ' M Api/Login.cs' : ''
+    if (top === undefined) stdout = ''
+
+    return { value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('model.complete', (_, e) => {
+    prompt = e.prompt
+
+    return {
+      value: {
+        isAnswered: true,
+        text: 'ABSTRACT: The login is fixed in both repos.\nTITLE: Login fix\n---\n## Where the work stands\nDone.\n## Next step\nNothing.',
+        usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 },
+      },
+    }
+  })
+  on('fs.write', (_, e) => {
+    files.set(e.path, e.text)
+
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: 'C:\\Front', surface: 'terminal', isInteractive: false })
+  await $.command.run({ command: 'handoff', args: 'keep', ...RUN })
+  const note = files.get('C:\\Front\\hand-off\\2026-12-02-0905-login-fix.md') ?? ''
+  expect(note).toContain('- Git repos:')
+  expect(note).toContain('  - C:\\Front (branch front-branch)')
+  expect(note).toContain('  - C:\\Back (branch back-branch)')
+  expect(note).toContain('## Last 3 commits: C:\\Front (branch front-branch)')
+  expect(note).toContain('## Last 3 commits: C:\\Back (branch back-branch)')
+  expect(note).toContain('- b1 | 2026-12-02 | back commit')
+  expect(note).toContain('## Not committed yet: C:\\Back (branch back-branch)')
+  expect(note).not.toContain('## Not committed yet: C:\\Front')
+  expect(note).not.toContain('C:\\Other')
+  expect(note).not.toContain('- Git branch:')
+  // The project's own repo comes first.
+  expect(note.indexOf('commits: C:\\Front')).toBeLessThan(note.indexOf('commits: C:\\Back'))
+  expect(prompt).toContain('GIT C:\\Back: branch back-branch')
+})
+
 test('the first hand-off in a project opens the setup, and writes nothing yet', async ($, on) => {
   const written: string[] = []
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:\\Work' }))
+  on('session.root', () => ({ value: 'C:\\Work' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
@@ -133,7 +220,7 @@ test('the note leaves out what the project chose not to refer to, and names the 
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:\\Work' }))
+  on('session.root', () => ({ value: 'C:\\Work' }))
   on('session.id', () => ({ value: 'conversation-2' }))
   on('session.messages', () => ({ value: messages }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
@@ -171,7 +258,7 @@ test('the setup opens as a pane drawn by its own key-reading module', async ($, 
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.root', () => ({ value: 'C:/Work' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
@@ -215,7 +302,7 @@ test('the first hand-off asked for in a conversation shows the kept settings bef
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.root', () => ({ value: 'C:/Work' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
@@ -238,7 +325,7 @@ test('in the setup, the arrows move along rows and between them, and Enter picks
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.root', () => ({ value: 'C:/Work' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))
@@ -275,7 +362,7 @@ test('while the setup is open it holds the prompt bar: nothing is sent, and the 
   on('command.register', () => ({ value: { command: 'handoff' } }))
   on('command.list', () => ({ value: [] }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.cwd', () => ({ value: 'C:/Work' }))
+  on('session.root', () => ({ value: 'C:/Work' }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.invalidate', () => ({ value: undefined }))

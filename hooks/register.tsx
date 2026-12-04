@@ -233,7 +233,7 @@ async function keepSettings($: EngineInterface, cwd: string, settings: Settings)
 
 /** Opens the setup panel with the project's settings as they are (or the defaults). */
 async function openSetup($: EngineInterface, then: { isKept: boolean } | undefined): Promise<void> {
-  const cwd = await $.session.cwd()
+  const cwd = await projectRoot($)
   const kept = await settingsOf($, cwd)
   setup.isOpen = true
   setup.then = then
@@ -254,6 +254,15 @@ async function openSetup($: EngineInterface, then: { isKept: boolean } | undefin
   // Shown a moment later, once the command's own line has left the prompt box:
   // a dialog takes the keyboard only from an empty prompt.
   $.clock.after(150, () => void showSetup($).catch(() => undefined))
+}
+
+/**
+ * The project the session belongs to: where it started (or where /cd took it),
+ * not the folder its last shell command ran in, which moves. Read as the
+ * session's directory where the root cannot be had.
+ */
+async function projectRoot($: EngineInterface): Promise<string> {
+  return $.session.root().catch(() => $.session.cwd())
 }
 
 /** The band's site id, as its last drawing named it. */
@@ -426,11 +435,42 @@ async function gitOf($: EngineInterface, cwd: string, commits: number): Promise<
   }
 }
 
+/** One git repo the note names: where it is, with its branch, commits and what is not committed. */
+type Repo = Git & { root: string }
+/** The most repos one note names, and the most folders looked up to find them. */
+const MAX_REPOS = 5
+const MAX_DIRS = 40
+
+const dirOf = (path: string): string => {
+  const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+
+  return cut > 0 ? path.slice(0, cut) : path
+}
+const sameKey = (path: string): string => path.replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+
+/** The repos the work is in: the project's own first, then each other one a changed file is in. */
+async function reposOf($: EngineInterface, cwd: string, files: readonly string[], commits: number): Promise<Repo[]> {
+  const repos: Repo[] = []
+  const found = new Set<string>()
+  const dirs = [...new Set([cwd, ...files.map(dirOf)])].slice(0, MAX_DIRS)
+  for (const dir of dirs) {
+    if (repos.length >= MAX_REPOS) break
+    const top = await git($, dir, ['rev-parse', '--show-toplevel'])
+    if (top === '' || found.has(sameKey(top))) continue
+    found.add(sameKey(top))
+    const one = await gitOf($, top, commits)
+    // git answers with slashes; the note writes the folder the way the project's own path is written.
+    if (one !== undefined) repos.push({ ...one, root: sepOf(cwd) === '\\' ? top.replace(/\//g, '\\') : top })
+  }
+
+  return repos
+}
+
 const SYSTEM =
   'You write hand-off notes: short notes that let another AI coding agent, who has seen nothing of the conversation, pick the work up at once. You write only what the material says.'
 
 const RULES = [
-  'Below are the last exchanges of a conversation between a person and an AI coding assistant, oldest first, and, where the project is in git, its last commits. Write the hand-off note for the agent who continues this work in a new conversation.',
+  'Below are the last exchanges of a conversation between a person and an AI coding assistant, oldest first, and, where the work is in git, the last commits of each repo it touched. Write the hand-off note for the agent who continues this work in a new conversation.',
   'Answer in exactly this form, and nothing else:',
   '',
   'ABSTRACT: one sentence, at most 30 words, saying what the task is and where it stands. It is the first thing the next agent reads.',
@@ -455,15 +495,19 @@ type Written = { path: string; abstract: string } | { problem: string }
 /** Writes the note, and answers where it is. */
 async function writeNote($: EngineInterface, settings: Settings): Promise<Written> {
   const { folder } = settings
-  const cwd = await $.session.cwd()
+  const cwd = await projectRoot($)
   const all = exchangesOf(await $.session.messages())
   const isTalkRead = settings.exchanges !== NO_EXCHANGES
   if (!isTalkRead && settings.commits === 0) return { problem: 'The hand-off settings refer to nothing: choose a conversation or a git commit amount (/handoff setup).' }
   if (isTalkRead && all.length === 0) return { problem: 'There is nothing to hand off yet: this conversation has no exchange.' }
   const recent = isTalkRead ? recentOf(all, settings.exchanges) : []
-  // The git part: the last commits and, with them, what is not committed yet.
+  // The git part: the last commits and, with them, what is not committed yet, of the project's repo
+  // and of every other repo a file changed in these exchanges is in.
   const usesGit = settings.commits > 0
-  const repo = usesGit ? await gitOf($, cwd, settings.commits) : undefined
+  const changed = [...new Set((isTalkRead ? recent : all).flatMap(one => one.files))]
+  const repos = usesGit ? await reposOf($, cwd, changed, settings.commits) : []
+  const isMany = repos.length > 1
+  const nameOf = (repo: Repo): string => (isMany ? `: ${repo.root} (branch ${repo.branch || 'detached'})` : '')
   // The SDD files these exchanges read or changed: those under the project's SDD folder.
   const sddMark = settings.sddFolder.replace(/[\\/]+/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase()
   const sddFiles = settings.sdd
@@ -471,13 +515,13 @@ async function writeNote($: EngineInterface, settings: Settings): Promise<Writte
     : []
   const material = [
     isTalkRead ? recent.map((one, at) => textOf(one, at + 1)).join('\n\n') : 'CONVERSATION: none is given. Write the note from the commits and what is not committed alone.',
-    repo === undefined
+    repos.length === 0
       ? usesGit
         ? 'GIT: the project is not in git.'
         : ''
-      : settings.commits > 0
-        ? `GIT: branch ${repo.branch || '(detached)'}\nLast commits, newest first:\n${repo.commits.join('\n') || '(none)'}`
-        : `GIT: branch ${repo.branch || '(detached)'}`,
+      : repos
+          .map(repo => `GIT${isMany ? ` ${repo.root}` : ''}: branch ${repo.branch || '(detached)'}\nLast commits, newest first:\n${repo.commits.join('\n') || '(none)'}`)
+          .join('\n\n'),
     sddFiles.length > 0 ? `SDD FILES used in these exchanges:\n${sddFiles.join('\n')}` : '',
   ]
     .filter(part => part !== '')
@@ -520,22 +564,22 @@ async function writeNote($: EngineInterface, settings: Settings): Promise<Writte
     }`,
     `- Project folder: ${cwd}`,
     `- Conversation: ${await $.session.id()} (still resumable for the details)`,
-    ...(repo === undefined ? [] : [`- Git branch: ${repo.branch || '(detached)'}`]),
+    ...(isMany
+      ? ['- Git repos:', ...repos.map(repo => `  - ${repo.root} (branch ${repo.branch || 'detached'})`)]
+      : repos.map(repo => `- Git branch: ${repo.branch || '(detached)'}`)),
     '',
     ...(sddFiles.length > 0
       ? ['## Spec (SDD)', 'The plan is in these files; this note does not repeat it.', ...sddFiles.map(file => `- ${file}`), '']
       : []),
     body,
     '',
-    ...(repo === undefined
-      ? []
-      : [
-          `## Last ${settings.commits} commits`,
-          'Newest first. Read them (`git show <hash>`) for what the work looked like as it was committed.',
-          ...(repo.commits.length > 0 ? repo.commits.map(line => `- ${line}`) : ['- (no commits yet)']),
-          '',
-        ]),
-    ...(repo !== undefined && settings.pending && repo.pending.length > 0 ? ['## Not committed yet', '```', ...repo.pending, '```', ''] : []),
+    ...repos.flatMap(repo => [
+      `## Last ${settings.commits} commits${nameOf(repo)}`,
+      `Newest first. Read them (\`git ${isMany ? `-C "${repo.root}" ` : ''}show <hash>\`) for what the work looked like as it was committed.`,
+      ...(repo.commits.length > 0 ? repo.commits.map(line => `- ${line}`) : ['- (no commits yet)']),
+      '',
+      ...(settings.pending && repo.pending.length > 0 ? [`## Not committed yet${nameOf(repo)}`, '```', ...repo.pending, '```', ''] : []),
+    ]),
     ...(files.length > 0 ? ['## Files changed in these exchanges', ...files.map(file => `- ${file}`), ''] : []),
   ].join('\n')
   await $.fs.write(path, note)
@@ -775,49 +819,57 @@ export const register: Register = on => {
         argumentHint: '[keep: write the note and stay here | setup: where notes go, what they refer to]',
       })
       .catch(() => undefined)
+    // The dashboard may register its command after this mod first looked:
+    // look again now, and once more a moment later, so the tab is never left undrawn.
+    void findDashboard($).catch(() => undefined)
+    $.clock.after(1000, () => void findDashboard($).catch(() => undefined))
 
     return next(e)
   })
 
   on('command.run', { command: 'handoff' }, async ($, e) => {
-    if (/^setup\b/i.test(e.args.trim())) {
-      await openSetup($, undefined)
+    try {
+      if (/^setup\b/i.test(e.args.trim())) {
+        await openSetup($, undefined)
 
-      return { text: 'Hand-off setup is open above the prompt.' }
-    }
-    const isKept = /^keep\b/i.test(e.args.trim())
-    if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
-    const cwd = await $.session.cwd()
-    let settings = await settingsOf($, cwd)
-    // The first hand-off asked for in this conversation shows the settings
-    // first; one this mod starts by itself (the Auto fill) never waits on them.
-    const isByItself = e.origin.kind === 'plugin' && e.origin.name === 'hand-off'
-    if (settings !== undefined && isInteractive && !isSeenHere && !isByItself) {
-      await openSetup($, { isKept })
-
-      return { text: 'The hand-off settings for this conversation are open above the prompt. Save them, then press HAND-OFF again.' }
-    }
-    if (settings === undefined) {
-      if (isInteractive) {
-        // Set up above the prompt; saving runs the hand-off again.
+        return { text: 'Hand-off setup is open above the prompt.' }
+      }
+      const isKept = /^keep\b/i.test(e.args.trim())
+      if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
+      const cwd = await projectRoot($)
+      let settings = await settingsOf($, cwd)
+      // The first hand-off asked for in this conversation shows the settings
+      // first; one this mod starts by itself (the Auto fill) never waits on them.
+      const isByItself = e.origin.kind === 'plugin' && e.origin.name === 'hand-off'
+      if (settings !== undefined && isInteractive && !isSeenHere && !isByItself) {
         await openSetup($, { isKept })
 
-        return { text: 'Set up hand-off for this project above the prompt first: where the notes go, and what they refer to. After saving, run /handoff again.' }
+        return { text: 'The hand-off settings for this conversation are open above the prompt. Save them, then press HAND-OFF again.' }
       }
-      settings = { folder: hereOf(cwd), ...DEFAULT_REFS }
-    }
-    $.ui.toast('Writing the hand-off note...')
-    gauge.isWriting = true
-    $.ui.invalidate('ui.render')
-    const written = await writeNote($, settings).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
-    gauge.isWriting = false
-    $.ui.invalidate('ui.render')
-    if ('problem' in written) return { text: written.problem }
-    if (isKept) return { text: `Hand-off note written: ${written.path}\n\nTASK: ${written.abstract}` }
-    // Once this command has answered: clear, and pick the work up from the note.
-    $.clock.after(400, () => void startFrom($, written.path))
+      if (settings === undefined) {
+        if (isInteractive) {
+          // Set up above the prompt; saving runs the hand-off again.
+          await openSetup($, { isKept })
 
-    return { text: `Hand-off note written: ${written.path}\n\nStarting a fresh conversation from it. This conversation stays in the list, should you need it.` }
+          return { text: 'Set up hand-off for this project above the prompt first: where the notes go, and what they refer to. After saving, run /handoff again.' }
+        }
+        settings = { folder: hereOf(cwd), ...DEFAULT_REFS }
+      }
+      $.ui.toast('Writing the hand-off note...')
+      gauge.isWriting = true
+      $.ui.invalidate('ui.render')
+      const written = await writeNote($, settings).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
+      gauge.isWriting = false
+      $.ui.invalidate('ui.render')
+      if ('problem' in written) return { text: written.problem }
+      if (isKept) return { text: `Hand-off note written: ${written.path}\n\nTASK: ${written.abstract}` }
+      // Once this command has answered: clear, and pick the work up from the note.
+      $.clock.after(400, () => void startFrom($, written.path))
+
+      return { text: `Hand-off note written: ${written.path}\n\nStarting a fresh conversation from it. This conversation stays in the list, should you need it.` }
+    } catch (err) {
+      return { text: `The hand-off could not run: ${String(err).slice(0, 300)}` }
+    }
   })
 
   // A hand-off by itself: at the end of a main reply that answered (not one
@@ -828,7 +880,7 @@ export const register: Register = on => {
     void (async () => {
       const percent = (await $.session.usage()).context.percent
       if (percent === undefined) return
-      const settings = await settingsOf($, await $.session.cwd())
+      const settings = await settingsOf($, await projectRoot($))
       if (settings === undefined || settings.auto === 0 || percent < settings.auto) return
       $.ui.toast(`Context ${Math.round(percent)}% full: handing off by itself.`)
       await $.command.run({ command: 'handoff' })

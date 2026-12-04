@@ -2,7 +2,7 @@
 
 A way to compact a Claude Code conversation that keeps the work, not the talk.
 
-`/handoff` reads the last 5 to 10 exchanges of the conversation (what you asked, what Claude did and answered) and, where the project is in git, its last five commits. A model writes a short note from those, and the note is kept as a file in the place you chose for the project (see below). Then the conversation is cleared and a fresh one starts from the note: Claude reads it, says in two or three lines what it understands the task and the next step to be, and waits for your go-ahead.
+`/handoff` reads the last 5 to 10 exchanges of the conversation (what you asked, what Claude did and answered) and, where the work is in git, the last commits of each repository it changed files in (the project's own first). A model writes a short note from those, and the note is kept as a file in the place you chose for the project (see below). Then the conversation is cleared and a fresh one starts from the note: Claude reads it, says in two or three lines what it understands the task and the next step to be, and waits for your go-ahead.
 
 The note opens with one sentence that tells the next agent what the task is:
 
@@ -24,6 +24,8 @@ TASK: Add the savings line to the cart; the line shows, tests are owed.
 ## Not committed yet
 ## Files changed in these exchanges
 ```
+
+When the exchanges changed files in more than one repository (say a frontend and a backend), the note lists them under `- Git repos:` and gives each its own commits and not-committed sections. A repository that was only read is not named.
 
 This is an unofficial mod, not made or supported by Anthropic.
 
@@ -103,4 +105,4 @@ Each note is one call to Sonnet, reading the last exchanges (at most about 36,00
 ## What it needs
 
 - Claude Code with mods (function-hooks plugins), in a terminal.
-- git, for the commits part; outside a git repository the note is written without it.
+- git, for the commits part; files outside any git repository are left out of it.
