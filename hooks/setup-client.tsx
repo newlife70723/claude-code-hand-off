@@ -26,6 +26,12 @@ export type SetupPost = { key: string; ctrl?: boolean; meta?: boolean } | { pick
 
 const widthOf = (text: string): number => [...text].length
 const cut = (text: string, room: number): string => ([...text].length <= room ? text : `${[...text].slice(0, Math.max(0, room - 1)).join('')}…`)
+/** As `cut`, keeping the end: a path's last folders say more than its first. */
+const cutStart = (text: string, room: number): string => {
+  const bare = text.startsWith('…') ? text.slice(1) : text
+
+  return [...text].length <= room ? text : `…${[...bare].slice(Math.max(0, [...bare].length - Math.max(0, room - 1))).join('')}`
+}
 
 const Setup: ClientModule<SetupProps> = (props, surface) => {
   const { Box, Text } = surface.elements
@@ -72,7 +78,9 @@ const Setup: ClientModule<SetupProps> = (props, surface) => {
         }
         const isHere = at === lineAt
         if (line.kind === 'input') {
-          const field = line.value === '' && !isHere ? ` ${line.placeholder} ` : ` ${line.value}${isHere ? '_' : ''} `
+          // One terminal row, whatever is typed: a row that wrapped would move every row under it down, away from where a click looks for it.
+          const fieldRoom = Math.max(4, room - (line.lead ?? 0) - 3)
+          const field = line.value === '' && !isHere ? ` ${cut(line.placeholder, fieldRoom)} ` : ` ${cutStart(line.value, fieldRoom)}${isHere ? '_' : ''} `
 
           return (
             <Text key={`l${at}`}>
@@ -85,7 +93,11 @@ const Setup: ClientModule<SetupProps> = (props, surface) => {
         }
         const col = Math.min(props.cursor.col, line.items.length - 1)
         let used = line.lead ?? 0
-        const note = line.note === undefined ? '' : `  ${cut(line.note, Math.max(4, room - used - 30))}`
+        // The note takes what the row's controls leave, and no more: each row is one terminal row, so a
+        // click's row is the control's row (a wrapped row moved all rows under it, and clicks there missed).
+        const itemsWidth = line.items.reduce((sum, item, nth) => sum + widthOf(` ${item.label} `) + (nth === 0 ? 0 : 2), 0)
+        const noteRoom = room - used - itemsWidth - 2
+        const note = line.note === undefined || line.note === '' || noteRoom < 4 ? '' : `  ${cutStart(line.note, noteRoom)}`
 
         return (
           <Text key={`l${at}`}>

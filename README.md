@@ -50,6 +50,7 @@ claude plugin install hand-off --marketplace newlife70723/claude-code-hand-off
 - `/handoff` writes the note, clears the conversation and starts again from the note. The old conversation stays in the list, should you need it.
 - `/handoff keep` writes the note and stays in this conversation.
 - `/handoff setup` opens the settings (below).
+- `/handoff setup <folder>` opens the settings of that folder (a project other than this session's; quote a path with spaces), showing what is kept for it (its slashes either way) or the defaults where nothing is. The [dispatch](https://github.com/newlife70723/claude-code-dispatch) mod uses it to set up a task's repo before its executor hands off.
 - A HAND-OFF tab above the prompt: its word does the same as `/handoff`, its `≡` opens the settings. Beside it, how full the context is; its color turns amber from half full and red above 80%.
 
 ```

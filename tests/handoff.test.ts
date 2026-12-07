@@ -297,6 +297,158 @@ test('the setup opens as a pane drawn by its own key-reading module', async ($, 
   await pane.unmount()
 })
 
+test('/handoff setup <folder> opens the settings of that folder, not of the session; without one, the session\'s as before', async ($, on) => {
+  const written = new Map<string, string>()
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:/Manager' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', () => ({ deny: 'no such file' }))
+  on('fs.write', (_, e) => {
+    written.set(e.path, e.text)
+
+    return { value: undefined }
+  })
+
+  await $.session.start({ cwd: 'C:/Manager', surface: 'terminal', isInteractive: true })
+  const ran = await $.command.run({ command: 'handoff', args: 'setup "E:/Repos/app/"', ...RUN })
+  expect(JSON.stringify(ran)).toContain('Hand-off setup for E:/Repos/app is open')
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  const pane = await $.ui.mount({
+    plugin: 'hand-off',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'hand-off-setup',
+    viewport: { columns: 160, rows: 40 },
+    props: { title: 'HAND-OFF', isFocused: true, bodyColumns: 70, placement: 'inline', scroll: { offset: 0, bodyRows: 12 }, view: {} },
+  })
+  const shown = JSON.stringify(await pane.find({ type: 'Client' }))
+  // The place offered is the named folder's own hand-off folder, not the session's.
+  expect(shown).toContain('E:/Repos/app/hand-off')
+  expect(shown).not.toContain('C:/Manager')
+  await pane.unmount()
+
+  // Without a folder, it is the session's project, as before.
+  await $.command.run({ command: 'handoff', args: 'setup', ...RUN })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  const own = await $.ui.mount({
+    plugin: 'hand-off',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'hand-off-setup',
+    viewport: { columns: 160, rows: 40 },
+    props: { title: 'HAND-OFF', isFocused: true, bodyColumns: 70, placement: 'inline', scroll: { offset: 0, bodyRows: 12 }, view: {} },
+  })
+  expect(JSON.stringify(await own.find({ type: 'Client' }))).toContain('C:/Manager/hand-off')
+  await own.unmount()
+})
+
+test('/handoff setup <folder> shows that folder\'s kept settings, its slashes either way', async ($, on) => {
+  const written = new Map<string, string>()
+  const places = { 'e:\\repos\\app': { folder: 'D:\\Notes\\app', exchanges: 20, commits: 3, pending: true, files: true, sdd: true, sddFolder: 'docs/sdd', auto: 0 } }
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:/Manager' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Home' : undefined }))
+  on('fs.read', (_, e) => (e.path.endsWith('hand-off-places.json') ? { value: written.get(e.path) ?? JSON.stringify(places) } : { deny: 'no such file' }))
+  on('fs.write', (_, e) => {
+    written.set(e.path, e.text)
+
+    return { value: undefined }
+  })
+  const mountPane = () =>
+    $.ui.mount({
+      plugin: 'hand-off',
+      surface: 'terminal',
+      component: 'Pane',
+      requestId: 'hand-off-setup',
+      viewport: { columns: 160, rows: 40 },
+      props: { title: 'HAND-OFF', isFocused: true, bodyColumns: 70, placement: 'inline', scroll: { offset: 0, bodyRows: 12 }, view: {} },
+    })
+
+  await $.session.start({ cwd: 'C:/Manager', surface: 'terminal', isInteractive: true })
+  // Named with forward slashes; kept with backslashes: the same project.
+  await $.command.run({ command: 'handoff', args: 'setup E:/Repos/app', ...RUN })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  const pane = await mountPane()
+  // The kept notes folder is the one chosen, not the defaults.
+  expect(JSON.stringify(await pane.find({ type: 'Client' }))).toContain('D:\\\\Notes\\\\app')
+  // The Conversation page: the kept 20, not the default 10.
+  await pane.key({ key: 'right' })
+  await pane.key({ key: 'return' })
+  await pane.unmount()
+  const conversation = JSON.stringify(await (await mountPane()).find({ type: 'Client' }))
+  expect(conversation).toContain('(●) The last 20')
+})
+
+test('every row of the setup is one terminal row, however long the folder: a click lands on the control it shows (Cancel closes)', async ($, on) => {
+  const closed: string[] = []
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:/Manager' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', (_, e) => {
+    closed.push(e.id)
+
+    return { value: undefined }
+  })
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Home' : undefined }))
+  on('fs.read', () => ({ deny: 'no such file' }))
+  const COLUMNS = 66
+
+  await $.session.start({ cwd: 'C:/Manager', surface: 'terminal', isInteractive: true })
+  // A long project folder: its hand-off folder is the note beside the first option.
+  await $.command.run({ command: 'handoff', args: 'setup E:\\work-folders\\my-projects-dispatch', ...RUN })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  const pane = await $.ui.mount({
+    plugin: 'hand-off',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'hand-off-setup',
+    viewport: { columns: 160, rows: 40 },
+    props: { title: 'HAND-OFF', isFocused: true, bodyColumns: COLUMNS + 2, placement: 'inline', scroll: { offset: 0, bodyRows: 14 }, view: {} },
+  })
+  await pane.resize({ columns: COLUMNS, rows: 14 })
+  // The rows as the setup's own module drew them: the children of its column, each one row of text.
+  type Drawn = string | { children?: readonly Drawn[] }
+  const textOf = (node: Drawn): string => (typeof node === 'string' ? node : (node.children ?? []).map(textOf).join(''))
+  const column = (await pane.find({ type: 'Box', in: 'hand-off-setup-keys' })) as { children?: readonly Drawn[] } | undefined
+  const rows = (column?.children ?? []).map(textOf)
+  expect(rows.length).toBeGreaterThan(5)
+  // No row is wider than the drawing: none wraps, so the rows stay where a click looks for them.
+  for (const row of rows) expect([...row].length).toBeLessThanOrEqual(COLUMNS)
+  // The note keeps the end of the path.
+  expect(rows.some(row => row.endsWith('dispatch\\hand-off'))).toBe(true)
+  // A click on Cancel, on the row it is drawn on, closes the setup.
+  const at = rows.findIndex(row => row.includes(' Cancel '))
+  const x = (rows[at] ?? '').indexOf(' Cancel ') + 2
+  await pane.pointer({ type: 'down', x, y: at, button: 'left' })
+  for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  expect(closed).toEqual(['hand-off-setup'])
+})
+
 test('the first hand-off asked for in a conversation shows the kept settings before running', async ($, on) => {
   const written: string[] = []
   on('command.register', () => ({ value: { command: 'handoff' } }))

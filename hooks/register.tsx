@@ -24,6 +24,7 @@ import type { SetupItem, SetupLine, SetupPost } from './setup-client'
 //   /handoff        writes the note, then clears the conversation and starts
 //                   again from the note (the old conversation stays resumable)
 //   /handoff keep   writes the note and stays in this conversation
+//   /handoff setup [folder]  opens the settings: this project's, or the named folder's
 //
 // A HAND-OFF button always shows in the band above the prompt, in a small
 // frame drawn as the dashboard mod's panels are: pressing it is /handoff.
@@ -197,9 +198,23 @@ async function readPlaces($: EngineInterface): Promise<Record<string, unknown>> 
   }
 }
 
+/**
+ * The key a project has in the places file: the one already there for it,
+ * whichever way its slashes go (a folder named by /handoff setup <folder> may
+ * be written with either), else its own (lower case, no trailing slash).
+ */
+function placeKeyOf(places: Record<string, unknown>, cwd: string): string {
+  const own = keyOf(cwd)
+  if (own in places) return own
+  const bare = (key: string): string => keyOf(key).replace(/\//g, '\\')
+
+  return Object.keys(places).find(key => bare(key) === bare(cwd)) ?? own
+}
+
 /** This project's settings, or undefined where it was never set up. (An early entry was the folder alone.) */
 async function settingsOf($: EngineInterface, cwd: string): Promise<Settings | undefined> {
-  const kept = (await readPlaces($))[keyOf(cwd)]
+  const places = await readPlaces($)
+  const kept = places[placeKeyOf(places, cwd)]
   if (typeof kept === 'string') return kept === '' ? undefined : { folder: kept, ...DEFAULT_REFS }
   if (kept === null || typeof kept !== 'object') return undefined
   const one = kept as Partial<Settings>
@@ -227,13 +242,17 @@ async function keepSettings($: EngineInterface, cwd: string, settings: Settings)
   const file = await placesFile($)
   if (file === undefined) return
   const places = await readPlaces($)
-  places[keyOf(cwd)] = settings
+  places[placeKeyOf(places, cwd)] = settings
   await $.fs.write(file, `${JSON.stringify(places, null, 2)}\n`)
 }
 
-/** Opens the setup panel with the project's settings as they are (or the defaults). */
-async function openSetup($: EngineInterface, then: { isKept: boolean } | undefined): Promise<void> {
-  const cwd = await projectRoot($)
+/**
+ * Opens the setup panel with the project's settings as they are (or the
+ * defaults). `folder`: the project to set up, where it is not this session's
+ * (`/handoff setup <folder>`, as the dispatch mod asks for a task's repo).
+ */
+async function openSetup($: EngineInterface, then: { isKept: boolean } | undefined, folder?: string): Promise<void> {
+  const cwd = folder ?? (await projectRoot($))
   const kept = await settingsOf($, cwd)
   setup.isOpen = true
   setup.then = then
@@ -816,7 +835,7 @@ export const register: Register = on => {
       .register({
         name: 'handoff',
         description: 'Compact by hand-off: write a note of the current work to the hand-off folder and start fresh from it',
-        argumentHint: '[keep: write the note and stay here | setup: where notes go, what they refer to]',
+        argumentHint: '[keep: write the note and stay here | setup [folder]: where notes go, what they refer to (this project, or the folder named)]',
       })
       .catch(() => undefined)
     // The dashboard may register its command after this mod first looked:
@@ -829,10 +848,13 @@ export const register: Register = on => {
 
   on('command.run', { command: 'handoff' }, async ($, e) => {
     try {
-      if (/^setup\b/i.test(e.args.trim())) {
-        await openSetup($, undefined)
+      const setupOf = /^setup\b\s*(.*)$/i.exec(e.args.trim())
+      if (setupOf !== null) {
+        // A folder named: that project's settings, not this session's.
+        const folder = (setupOf[1] ?? '').trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '')
+        await openSetup($, undefined, folder === '' ? undefined : folder)
 
-        return { text: 'Hand-off setup is open above the prompt.' }
+        return { text: folder === '' ? 'Hand-off setup is open above the prompt.' : `Hand-off setup for ${folder} is open above the prompt.` }
       }
       const isKept = /^keep\b/i.test(e.args.trim())
       if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
