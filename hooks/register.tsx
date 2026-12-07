@@ -31,8 +31,8 @@ import type { SetupItem, SetupLine, SetupPost } from './setup-client'
 // Beside it, how full the context is.
 //
 // One of a series with the dashboard mod. Each works alone; where both are
-// installed they show as one: the dashboard draws the button above its
-// panels and this mod leaves its own out. (The dashboard is known to be
+// installed they show as one: the dashboard draws a HAND-OFF box (RUN,
+// SETTING) first in its row and this mod leaves its own out. (The dashboard is known to be
 // there by its /dashboard command being listed.)
 //
 // Only the last exchanges are read, never the whole conversation: that keeps

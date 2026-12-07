@@ -63,12 +63,13 @@ The first hand-off asked for in each conversation shows the settings first (with
 
 ## With the dashboard mod
 
-The hand-off is one of a series with [claude-code-dashboard](https://github.com/newlife70723/claude-code-dashboard), a small dashboard of token usage and memory above the prompt. Each works alone. Where both are installed, they show as one: the dashboard draws the HAND-OFF tab on top of its token usage panel, and this mod leaves its own button out while `/handoff` keeps working.
+The hand-off is one of a series with [claude-code-dashboard](https://github.com/newlife70723/claude-code-dashboard), a small dashboard of token usage and memory above the prompt. Each works alone. Where both are installed, they show as one: the dashboard draws a HAND-OFF box first in its row, before the token usage panel, with `► RUN` (the same as `/handoff`) over `≡ SETTING` (the settings), and this mod leaves its own button out while `/handoff` keeps working.
 
 ```
-╭──────────────╮
-│ ≡ HAND-OFF   │
-╭─ TOKEN USAGE · Opus 5.5 ──────╮
+╭─ HAND-OFF ─╮ ╭─ TOKEN USAGE · Opus 5.5 ──────────────────╮
+│ ► RUN      │ │ ██ 44%       ██ 16%       ██ 91%   $94.38 │
+│ ≡ SETTING  │ │ ██ context   ██ 5 hours   ██ 7 days cost  │
+╰────────────╯ ╰───────────────────────────────────────────╯
 ```
 
 Each knows the other is there by its command (`/dashboard`, `/handoff`); neither holds the other's code.
