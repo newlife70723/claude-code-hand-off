@@ -449,6 +449,134 @@ test('every row of the setup is one terminal row, however long the folder: a cli
   expect(closed).toEqual(['hand-off-setup'])
 })
 
+test('Auto: a fill the person types is kept, shows as the choice when the setup opens again, and one outside 10 to 95 is refused', async ($, on) => {
+  const written = new Map<string, string>()
+  const closed: string[] = []
+  const places = { 'e:\\repos\\app': { folder: 'D:\\Notes\\app', exchanges: 10, commits: 5, pending: true, files: true, sdd: true, sddFolder: 'docs/sdd', auto: 65 } }
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:/Manager' }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000, tokens: 20_000, percent: 10 }, rateLimits: [] } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.open', () => ({ value: { isPlaced: true as const } }))
+  on('ui.close', (_, e) => {
+    closed.push(e.id)
+
+    return { value: undefined }
+  })
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:\\Home' : undefined }))
+  on('fs.read', (_, e) => (e.path.endsWith('hand-off-places.json') ? { value: written.get(e.path) ?? JSON.stringify(places) } : { deny: 'no such file' }))
+  on('fs.write', (_, e) => {
+    written.set(e.path, e.text)
+
+    return { value: undefined }
+  })
+  const COLUMNS = 66
+  const mountPane = async () => {
+    const pane = await $.ui.mount({
+      plugin: 'hand-off',
+      surface: 'terminal',
+      component: 'Pane',
+      requestId: 'hand-off-setup',
+      viewport: { columns: 160, rows: 40 },
+      props: { title: 'HAND-OFF', isFocused: true, bodyColumns: COLUMNS + 2, placement: 'inline', scroll: { offset: 0, bodyRows: 14 }, view: {} },
+    })
+    await pane.resize({ columns: COLUMNS, rows: 14 })
+
+    return pane
+  }
+  type Drawn = string | { children?: readonly Drawn[] }
+  const textOf = (node: Drawn): string => (typeof node === 'string' ? node : (node.children ?? []).map(textOf).join(''))
+  const rowsOf = async (pane: Awaited<ReturnType<typeof mountPane>>): Promise<string[]> =>
+    (((await pane.find({ type: 'Box', in: 'hand-off-setup-keys' })) as { children?: readonly Drawn[] } | undefined)?.children ?? []).map(textOf)
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+  }
+  const kept = (): unknown => {
+    const text = [...written.values()][0]
+
+    return text === undefined ? undefined : (JSON.parse(text) as Record<string, { auto: number }>)['e:\\repos\\app']?.auto
+  }
+
+  await $.session.start({ cwd: 'C:/Manager', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'handoff', args: 'setup E:/Repos/app', ...RUN })
+  await settle()
+  // Right along the tabs to Auto, Enter to open it.
+  let pane = await mountPane()
+  for (const key of ['right', 'right', 'right', 'return']) await pane.key({ key })
+  await pane.unmount()
+  pane = await mountPane()
+  let rows = await rowsOf(pane)
+  // The kept 65 is not one of the offered fills: the typed choice is the one on, with its number in the box.
+  expect(rows.some(row => row.includes('(●) A percent I type (10 to 95)'))).toBe(true)
+  expect(rows.some(row => /\(●\) At \d+% full|\(●\) Off/.test(row))).toBe(false)
+  expect(rows.some(row => row.trim() === '65')).toBe(true)
+  // Every row is one terminal row, so clicks find their rows.
+  for (const row of rows) expect([...row].length).toBeLessThanOrEqual(COLUMNS)
+  // Down to the box (tabs, Off, 50, 60, 70, 80, the typed choice, the box), then type 120: refused at Save.
+  for (let step = 0; step < 7; step++) await pane.key({ key: 'down' })
+  for (const key of ['backspace', 'backspace', '1', '2', 'x', '0']) await pane.key({ key })
+  await pane.key({ key: 'down' })
+  await pane.key({ key: 'return' })
+  await settle()
+  await pane.unmount()
+  pane = await mountPane()
+  rows = await rowsOf(pane)
+  expect(rows.some(row => row.includes('Auto: type a whole number from 10 to 95'))).toBe(true)
+  expect(written.size).toBe(0)
+  expect(closed).toEqual([])
+  // 9 is under the bounds: refused too. (The highlight is on Save: up to the box.)
+  await pane.key({ key: 'up' })
+  for (const key of ['backspace', 'backspace', 'backspace', '9']) await pane.key({ key })
+  await pane.key({ key: 'down' })
+  await pane.key({ key: 'return' })
+  await settle()
+  expect(written.size).toBe(0)
+  // 35 is kept; a click on Save, on the row it is drawn on.
+  await pane.unmount()
+  pane = await mountPane()
+  await pane.key({ key: 'up' })
+  for (const key of ['backspace', '3', '5']) await pane.key({ key })
+  await pane.unmount()
+  pane = await mountPane()
+  rows = await rowsOf(pane)
+  for (const row of rows) expect([...row].length).toBeLessThanOrEqual(COLUMNS)
+  const at = rows.findIndex(row => row.includes(' Save '))
+  await pane.pointer({ type: 'down', x: (rows[at] ?? '').indexOf(' Save ') + 2, y: at, button: 'left' })
+  await settle()
+  expect(kept()).toBe(35)
+  expect(closed).toEqual(['hand-off-setup'])
+  await pane.unmount()
+  // Opened again: 35 shows as the choice.
+  await $.command.run({ command: 'handoff', args: 'setup E:/Repos/app', ...RUN })
+  await settle()
+  pane = await mountPane()
+  for (const key of ['right', 'right', 'right', 'return']) await pane.key({ key })
+  await pane.unmount()
+  pane = await mountPane()
+  rows = await rowsOf(pane)
+  expect(rows.some(row => row.includes('(●) A percent I type'))).toBe(true)
+  expect(rows.some(row => row.trim() === '35')).toBe(true)
+  // A preset picked after it: the typed choice is off, and Cancel still closes from its row.
+  await pane.key({ key: 'down' })
+  await pane.key({ key: 'down' })
+  await pane.key({ key: 'return' })
+  await pane.unmount()
+  pane = await mountPane()
+  rows = await rowsOf(pane)
+  expect(rows.some(row => row.includes('(●) At 50% full'))).toBe(true)
+  expect(rows.some(row => row.includes('(●) A percent I type'))).toBe(false)
+  const cancel = rows.findIndex(row => row.includes(' Cancel '))
+  await pane.pointer({ type: 'down', x: (rows[cancel] ?? '').indexOf(' Cancel ') + 2, y: cancel, button: 'left' })
+  await settle()
+  expect(closed).toEqual(['hand-off-setup', 'hand-off-setup'])
+  expect(kept()).toBe(35)
+})
+
 test('the first hand-off asked for in a conversation shows the kept settings before running', async ($, on) => {
   const written: string[] = []
   on('command.register', () => ({ value: { command: 'handoff' } }))
@@ -538,4 +666,98 @@ test('while the setup is open it holds the prompt bar: nothing is sent, and the 
 
   const sent = await $.prompt.submit({ text: 'hello', wait: false, origin: { kind: 'composer' } })
   expect(JSON.stringify(sent)).toContain('hand-off setup is open')
+})
+
+test('auto hand-off: a main reply that ends over the fill writes the note, clears and starts from it, once per crossing; under the fill, auto off or a subagent\'s turn: nothing', async ($, on) => {
+  const written: string[] = []
+  const toasts: string[] = []
+  const commands: string[] = []
+  const submitted: string[] = []
+  let percent = 60
+  let auto = 50
+  const messages = [
+    { role: 'user' as const, text: 'Rotate the key', toolUses: [] },
+    { role: 'assistant' as const, text: 'Rotated.', toolUses: [] },
+  ]
+  on('command.register', () => ({ value: { command: 'handoff' } }))
+  on('command.list', () => ({ value: [] }))
+  // Any command this mod runs itself (the /clear before the fresh start) is noted; the hand-off is not run this way.
+  on('command.run', (_, e) => {
+    commands.push(`${e.command} ${e.args ?? ''}`.trim())
+
+    return { text: '' }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: 'C:/Work' }))
+  on('session.id', () => ({ value: 'conversation-1' }))
+  on('session.messages', () => ({ value: messages }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1_000_000, tokens: percent * 10_000, percent }, rateLimits: [] } }))
+  on('clock.now', () => ({ value: new Date(2026, 11, 7, 17, 5).getTime() }))
+  on('clock.after', () => ({ value: undefined }))
+  on('clock.sleep', () => ({ value: undefined }))
+  on('ui.toast', (_, e) => {
+    toasts.push(e.text)
+
+    return { value: undefined }
+  })
+  on('ui.invalidate', () => ({ value: undefined }))
+  on('env.get', (_, e) => ({ value: e.name === 'USERPROFILE' ? 'C:/Home' : undefined }))
+  on('fs.read', (_, e) =>
+    e.path.endsWith('hand-off-places.json') ? { value: JSON.stringify({ 'c:/work': { folder: 'C:/Work/hand-off', exchanges: 10, commits: 0, auto } }) } : { deny: 'no such file' },
+  )
+  on('model.complete', () => ({
+    value: { isAnswered: true, text: 'ABSTRACT: Rotate the key.\nTITLE: Key rotation\n---\n## Where the work stands\nRotated.', usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } },
+  }))
+  on('fs.write', (_, e) => {
+    written.push(e.path)
+
+    return { value: undefined }
+  })
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+
+    return { text: e.text }
+  })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  const settle = async (): Promise<void> => {
+    for (let turn = 0; turn < 5000; turn++) await Promise.resolve()
+  }
+  const replyEnds = async (agentId?: string): Promise<void> => {
+    await $.turn.complete({ answer: 'ok', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer', ...(agentId === undefined ? {} : { agentId }) })
+    await settle()
+  }
+
+  await $.session.start({ cwd: 'C:/Work', surface: 'terminal', isInteractive: true })
+  // An executor's turn (a subagent) ends over the fill: nothing.
+  await replyEnds('executor-1')
+  expect(written).toEqual([])
+  // The main reply ends at 60%, auto 50%: the note is written at once (no settings shown first), then clear and a fresh start from it.
+  await replyEnds()
+  const NOTE = 'C:\\Work\\hand-off\\2026-12-07-1705-key-rotation.md'
+  // (The note's path in the text keeps the folder as the settings write it; the file system reports it with backslashes.)
+  const SAID = 'C:/Work/hand-off/2026-12-07-1705-key-rotation.md'
+  expect(written).toEqual([NOTE])
+  expect(toasts).toContain('Context 60% full: handing off by itself.')
+  expect(toasts.some(text => text.startsWith(`Hand-off note written: ${SAID}`))).toBe(true)
+  // The test kit runs the 400 ms wait itself: by now the conversation was cleared and the fresh one started from the note.
+  expect(commands).toEqual(['clear'])
+  expect(submitted.length).toBe(1)
+  expect(submitted[0]).toContain(`Read the hand-off note at "${SAID}"`)
+  // Still over the fill on the next reply (the same crossing): not again.
+  await replyEnds()
+  expect(written.length).toBe(1)
+  // The fresh conversation's reply is under the fill: nothing, and the next crossing may hand off again.
+  percent = 5
+  await replyEnds()
+  expect(written.length).toBe(1)
+  percent = 55
+  await replyEnds()
+  expect(written.length).toBe(2)
+  // Auto off: never, however full.
+  auto = 0
+  percent = 10
+  await replyEnds()
+  percent = 90
+  await replyEnds()
+  expect(written.length).toBe(2)
 })

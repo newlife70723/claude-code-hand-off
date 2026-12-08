@@ -16,7 +16,8 @@ import type { SetupItem, SetupLine, SetupPost } from './setup-client'
 // The answer is kept in ~/.claude/hand-off-places.json. A session nobody can
 // be asked in (claude -p) uses the project's folder.
 //
-// The setup's Auto page sets a context fill (50 to 80%, or never) at which the
+// The setup's Auto page sets a context fill (50 to 80%, a whole number from 10
+// to 95 the person types, or never) at which the
 // hand-off starts by itself: at the end of a reply, never in the middle of
 // work. In a session nobody is in, the fresh conversation then goes on with
 // the work; otherwise it says what it understood and waits, as after a press.
@@ -51,6 +52,16 @@ const NO_EXCHANGES = -1
 const EXCHANGE_AMOUNTS = [NO_EXCHANGES, 5, 10, 20, 0] as const
 /** The context fills, in percent, at which a hand-off may start by itself; 0 is never. */
 const AUTO_AMOUNTS = [0, 50, 60, 70, 80] as const
+/**
+ * The bounds of a fill the person types on the Auto page. Under 10% a fresh
+ * conversation can already be that full when it starts (a note read and the
+ * rules loaded); over 95% the conversation may be compacted or out of room
+ * before a reply ends there.
+ */
+const AUTO_MIN = 10
+const AUTO_MAX = 95
+/** A fill the Auto page keeps: 0 (never) or a whole percent within the bounds. */
+const isAutoFill = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && (n === 0 || (n >= AUTO_MIN && n <= AUTO_MAX))
 /** From this fill of the context, in percent, the button's note says it is time. */
 const TIME_FROM = 50
 
@@ -104,6 +115,10 @@ const setup = {
   isPicking: false,
   problem: '',
   refs: { ...DEFAULT_REFS },
+  /** True where the Auto fill is one the person types, not one of the offered ones. */
+  autoOwn: false,
+  /** The Auto fill as typed (digits only), until Save checks it. */
+  autoTyped: '',
   /** The highlight: which row of controls, and which control in it. */
   cursor: { stop: 0, col: 0 },
   /** While the setup is open it holds the prompt bar: what the person had typed there, put back at the close. */
@@ -164,6 +179,16 @@ function setupKey($: EngineInterface, key: string, typed = ''): void {
       const item = line.items[col]
       if (item !== undefined) setupActions.get(item.id)?.()
     }
+
+    return
+  }
+  if (line?.kind === 'input' && line.id === 'auto-input') {
+    // A percent: digits only, three at most (so 100 is seen, and refused at Save).
+    const more = typed !== '' && !typed.includes('\n') ? typed : key.length === 1 ? key : ''
+    if (key === 'backspace') setup.autoTyped = setup.autoTyped.slice(0, -1)
+    else if (key === 'return') setup.problem = ''
+    else setup.autoTyped = `${setup.autoTyped}${more.replace(/\D/g, '')}`.slice(0, 3)
+    $.ui.invalidate('ui.render')
 
     return
   }
@@ -234,7 +259,7 @@ async function settingsOf($: EngineInterface, cwd: string): Promise<Settings | u
     files: one.files !== false,
     sdd: one.sdd !== false,
     sddFolder: typeof one.sddFolder === 'string' && one.sddFolder.trim() !== '' ? one.sddFolder.trim() : DEFAULT_REFS.sddFolder,
-    auto: typeof one.auto === 'number' && (AUTO_AMOUNTS as readonly number[]).includes(one.auto) ? one.auto : 0,
+    auto: isAutoFill(one.auto) ? one.auto : 0,
   }
 }
 
@@ -269,6 +294,9 @@ async function openSetup($: EngineInterface, then: { isKept: boolean } | undefin
   }
   const { folder: _folder, ...refs } = kept ?? { folder: '', ...DEFAULT_REFS }
   setup.refs = refs
+  // A kept fill that is not one of the offered ones shows as the typed one, with its number.
+  setup.autoOwn = !(AUTO_AMOUNTS as readonly number[]).includes(refs.auto)
+  setup.autoTyped = setup.autoOwn ? String(refs.auto) : ''
   setup.inPane = false
   // Shown a moment later, once the command's own line has left the prompt box:
   // a dialog takes the keyboard only from an empty prompt.
@@ -698,8 +726,18 @@ function drawSetup($: EngineInterface, columns: number, elements: ElementTable, 
 
       return
     }
+    // A typed Auto fill is checked here: outside the bounds (or none typed) it is refused, nothing is kept.
+    const typedFill = setup.autoTyped === '' ? Number.NaN : Number(setup.autoTyped)
+    if (setup.autoOwn && !(isAutoFill(typedFill) && typedFill !== 0)) {
+      setup.page = 'auto'
+      setup.problem = `Auto: type a whole number from ${AUTO_MIN} to ${AUTO_MAX}, or pick one above.`
+      redraw()
+
+      return
+    }
+    const refs = setup.autoOwn ? { ...setup.refs, auto: typedFill } : setup.refs
     void (async () => {
-      await keepSettings($, setup.cwd, { folder, ...setup.refs })
+      await keepSettings($, setup.cwd, { folder, ...refs })
       isSeenHere = true
       close()
       $.ui.toast('Hand-off settings saved for this project. Press HAND-OFF or type /handoff to hand off.')
@@ -772,10 +810,20 @@ function drawSetup($: EngineInterface, columns: number, elements: ElementTable, 
             ]
           : [
               about('hand off by itself, at the end of a reply, once the context is this full'),
-              ...amounts('auto', AUTO_AMOUNTS, setup.refs.auto, n => (n === 0 ? 'Off: only by HAND-OFF or /handoff' : `At ${n}% full`), n => {
+              ...amounts('auto', AUTO_AMOUNTS, setup.autoOwn ? Number.NaN : setup.refs.auto, n => (n === 0 ? 'Off: only by HAND-OFF or /handoff' : `At ${n}% full`), n => {
                 setup.refs = { ...setup.refs, auto: n }
+                setup.autoOwn = false
+                setup.problem = ''
                 redraw()
               }),
+              one('auto-own', setup.autoOwn, `A percent I type (${AUTO_MIN} to ${AUTO_MAX})`, () => {
+                setup.autoOwn = true
+                setup.problem = ''
+                redraw()
+              }),
+              ...(setup.autoOwn
+                ? [{ kind: 'input' as const, id: 'auto-input', lead: 4, value: setup.autoTyped, placeholder: `type the percent, ${AUTO_MIN} to ${AUTO_MAX}` }]
+                : []),
             ]
   const tab = (id: Page, label: string): SetupItem => ({
     id: act(`tab-${id}`, () => {
@@ -824,6 +872,61 @@ function drawSetup($: EngineInterface, columns: number, elements: ElementTable, 
   )
 }
 
+/** The hand-off by itself: running now, and whether it already ran since the context last was under the fill. */
+const auto = { isRunning: false, isAbove: false }
+
+/**
+ * The hand-off itself, as /handoff runs it: `args` as typed ("", "keep",
+ * "setup [folder]"); `isByItself` for the one this mod starts at the Auto
+ * fill, which never waits on the settings. Answers the text to show.
+ */
+async function handOff($: EngineInterface, args: string, isByItself: boolean): Promise<{ text: string }> {
+  try {
+    const setupOf = /^setup\b\s*(.*)$/i.exec(args.trim())
+    if (setupOf !== null) {
+      // A folder named: that project's settings, not this session's.
+      const folder = (setupOf[1] ?? '').trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '')
+      await openSetup($, undefined, folder === '' ? undefined : folder)
+
+      return { text: folder === '' ? 'Hand-off setup is open above the prompt.' : `Hand-off setup for ${folder} is open above the prompt.` }
+    }
+    const isKept = /^keep\b/i.test(args.trim())
+    if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
+    const cwd = await projectRoot($)
+    let settings = await settingsOf($, cwd)
+    // The first hand-off asked for in this conversation shows the settings
+    // first; one this mod starts by itself (the Auto fill) never waits on them.
+    if (settings !== undefined && isInteractive && !isSeenHere && !isByItself) {
+      await openSetup($, { isKept })
+
+      return { text: 'The hand-off settings for this conversation are open above the prompt. Save them, then press HAND-OFF again.' }
+    }
+    if (settings === undefined) {
+      if (isInteractive) {
+        // Set up above the prompt; saving runs the hand-off again.
+        await openSetup($, { isKept })
+
+        return { text: 'Set up hand-off for this project above the prompt first: where the notes go, and what they refer to. After saving, run /handoff again.' }
+      }
+      settings = { folder: hereOf(cwd), ...DEFAULT_REFS }
+    }
+    $.ui.toast('Writing the hand-off note...')
+    gauge.isWriting = true
+    $.ui.invalidate('ui.render')
+    const written = await writeNote($, settings).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
+    gauge.isWriting = false
+    $.ui.invalidate('ui.render')
+    if ('problem' in written) return { text: written.problem }
+    if (isKept) return { text: `Hand-off note written: ${written.path}\n\nTASK: ${written.abstract}` }
+    // Once this command has answered: clear, and pick the work up from the note.
+    $.clock.after(400, () => void startFrom($, written.path))
+
+    return { text: `Hand-off note written: ${written.path}\n\nStarting a fresh conversation from it. This conversation stays in the list, should you need it.` }
+  } catch (err) {
+    return { text: `The hand-off could not run: ${String(err).slice(0, 300)}` }
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     isInteractive = e.isInteractive
@@ -846,66 +949,41 @@ export const register: Register = on => {
     return next(e)
   })
 
-  on('command.run', { command: 'handoff' }, async ($, e) => {
-    try {
-      const setupOf = /^setup\b\s*(.*)$/i.exec(e.args.trim())
-      if (setupOf !== null) {
-        // A folder named: that project's settings, not this session's.
-        const folder = (setupOf[1] ?? '').trim().replace(/^"(.*)"$/, '$1').replace(/[\\/]+$/, '')
-        await openSetup($, undefined, folder === '' ? undefined : folder)
-
-        return { text: folder === '' ? 'Hand-off setup is open above the prompt.' : `Hand-off setup for ${folder} is open above the prompt.` }
-      }
-      const isKept = /^keep\b/i.test(e.args.trim())
-      if (gauge.isWriting) return { text: 'A hand-off note is already being written.' }
-      const cwd = await projectRoot($)
-      let settings = await settingsOf($, cwd)
-      // The first hand-off asked for in this conversation shows the settings
-      // first; one this mod starts by itself (the Auto fill) never waits on them.
-      const isByItself = e.origin.kind === 'plugin' && e.origin.name === 'hand-off'
-      if (settings !== undefined && isInteractive && !isSeenHere && !isByItself) {
-        await openSetup($, { isKept })
-
-        return { text: 'The hand-off settings for this conversation are open above the prompt. Save them, then press HAND-OFF again.' }
-      }
-      if (settings === undefined) {
-        if (isInteractive) {
-          // Set up above the prompt; saving runs the hand-off again.
-          await openSetup($, { isKept })
-
-          return { text: 'Set up hand-off for this project above the prompt first: where the notes go, and what they refer to. After saving, run /handoff again.' }
-        }
-        settings = { folder: hereOf(cwd), ...DEFAULT_REFS }
-      }
-      $.ui.toast('Writing the hand-off note...')
-      gauge.isWriting = true
-      $.ui.invalidate('ui.render')
-      const written = await writeNote($, settings).catch((err: unknown) => ({ problem: `The hand-off note could not be written: ${String(err).slice(0, 160)}` }))
-      gauge.isWriting = false
-      $.ui.invalidate('ui.render')
-      if ('problem' in written) return { text: written.problem }
-      if (isKept) return { text: `Hand-off note written: ${written.path}\n\nTASK: ${written.abstract}` }
-      // Once this command has answered: clear, and pick the work up from the note.
-      $.clock.after(400, () => void startFrom($, written.path))
-
-      return { text: `Hand-off note written: ${written.path}\n\nStarting a fresh conversation from it. This conversation stays in the list, should you need it.` }
-    } catch (err) {
-      return { text: `The hand-off could not run: ${String(err).slice(0, 300)}` }
-    }
-  })
+  on('command.run', { command: 'handoff' }, async ($, e) =>
+    handOff($, e.args, e.origin.kind === 'plugin' && e.origin.name === 'hand-off'),
+  )
 
   // A hand-off by itself: at the end of a main reply that answered (not one
   // interrupted or failed), once the context is past the project's fill.
+  // Only the main loop's reply: a subagent's turn (an executor reporting)
+  // carries its agentId and is passed by. The hand-off runs here directly:
+  // a plugin's own $.command.run never reaches its own command.run hook, so
+  // "/handoff" run from here was answered by nobody.
+  // Once per crossing: after it ran (or failed), it waits until a reply ends
+  // under the fill again (the fresh conversation's first one) before it can
+  // run again; and never while one is running.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
-    if (e.agentId !== undefined || e.reason !== 'answer' || gauge.isWriting || setup.isOpen) return done
+    if (e.agentId !== undefined || e.reason !== 'answer' || gauge.isWriting || setup.isOpen || auto.isRunning) return done
     void (async () => {
       const percent = (await $.session.usage()).context.percent
       if (percent === undefined) return
       const settings = await settingsOf($, await projectRoot($))
-      if (settings === undefined || settings.auto === 0 || percent < settings.auto) return
-      $.ui.toast(`Context ${Math.round(percent)}% full: handing off by itself.`)
-      await $.command.run({ command: 'handoff' })
+      if (settings === undefined || settings.auto === 0 || percent < settings.auto) {
+        auto.isAbove = false
+
+        return
+      }
+      if (auto.isAbove || auto.isRunning) return
+      auto.isAbove = true
+      auto.isRunning = true
+      try {
+        $.ui.toast(`Context ${Math.round(percent)}% full: handing off by itself.`)
+        const { text } = await handOff($, '', true)
+        $.ui.toast(text)
+      } finally {
+        auto.isRunning = false
+      }
     })().catch(() => undefined)
 
     return done
